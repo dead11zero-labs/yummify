@@ -5,6 +5,7 @@ import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
 import de.yummify.app.data.local.SampleData
 import de.yummify.app.data.model.Ingredient
+import de.yummify.app.data.model.NotionPlan
 import de.yummify.app.data.model.Recipe
 import de.yummify.app.data.remote.NotionRecipeReader
 import kotlinx.coroutines.CancellationException
@@ -50,6 +51,17 @@ class RecipeRepository internal constructor(
     val favorites: StateFlow<Set<String>> = _favorites.asStateFlow()
 
     private var raw: List<Recipe> = emptyList()
+
+    /** Planning as Notion holds it, from the last successful refresh in this run; [generation] counts the refreshes. */
+    data class NotionPlans(val generation: Int, val plans: Map<String, NotionPlan>)
+    @Volatile private var notionPlans: NotionPlans? = null
+    private var plansGeneration = 0
+    // Dates written to Notion, numbered, so a refresh that was already running cannot bring back the value from before the write.
+    private val writtenDates = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, LocalDate?>>()
+    private val writeCounter = java.util.concurrent.atomic.AtomicLong()
+
+    /** Null until recipes were loaded from Notion in this run: the device cache may be older than what the app wrote since. */
+    fun notionPlans(): NotionPlans? = notionPlans
     private val _state = MutableStateFlow(RecipeState())
     val state: StateFlow<RecipeState> = _state.asStateFlow()
 
@@ -57,7 +69,10 @@ class RecipeRepository internal constructor(
     private fun reader() = config.preferences.value.let { readerFactory(it.tokenInput, it.databaseIdInput) }
     private fun cacheKey() = "recipes_${formatNotionId(config.preferences.value.databaseIdInput)}"
 
+    @Volatile private var lastRefreshStart = 0L
+
     init {
+        lastRefreshStart = System.currentTimeMillis()
         scope.launch {
             config.preferences.map { it.tokenInput.trim() to formatNotionId(it.databaseIdInput) }.distinctUntilChanged().collect {
                 loadCached()
@@ -67,6 +82,7 @@ class RecipeRepository internal constructor(
     }
 
     private fun loadCached() {
+        notionPlans = null
         raw = if (!configured) SampleData.recipes else runCatching {
             prefs.getString(cacheKey(), null)?.let { gson.fromJson<List<Recipe>>(it, object : TypeToken<List<Recipe>>() {}.type) }
         }.getOrNull().orEmpty().map { it.normalized() }
@@ -80,15 +96,22 @@ class RecipeRepository internal constructor(
     suspend fun refresh(): String? = withContext(Dispatchers.IO) {
         loadMutex.withLock {
             if (!configured) {
+                notionPlans = null
                 raw = SampleData.recipes
                 _state.value = RecipeState(withFavorites(raw))
                 return@withLock null
             }
+            lastRefreshStart = System.currentTimeMillis()
             _state.value = _state.value.copy(loading = true, error = null)
             try {
-                val loaded = reader().fetchAll()
+                val reader = reader()
+                val writesBefore = writeCounter.get()
+                val loaded = reader.fetchAll()
                 val now = LocalDateTime.now()
                 raw = loaded
+                val plans = reader.lastPlans.toMutableMap()
+                writtenDates.forEach { (id, write) -> if (write.first > writesBefore && id in plans) plans[id] = NotionPlan(write.second, plans[id]?.mealType) }
+                notionPlans = NotionPlans(++plansGeneration, plans)
                 prefs.edit().putString(cacheKey(), gson.toJson(loaded)).putString("${cacheKey()}_time", now.toString()).apply()
                 _state.value = RecipeState(withFavorites(raw), fromNotion = true, lastSync = now)
                 null
@@ -110,6 +133,11 @@ class RecipeRepository internal constructor(
     }
 
     fun refreshAsync() { scope.launch { refresh() } }
+
+    /** When the app comes back to the foreground: reload from Notion if the last load is older than [maxAgeMillis]. */
+    fun refreshIfStale(maxAgeMillis: Long = 15 * 60 * 1000L) {
+        if (configured && System.currentTimeMillis() - lastRefreshStart > maxAgeMillis) refreshAsync()
+    }
 
     /** Full recipe including the page body. Falls back to the cached list entry when offline. */
     suspend fun recipe(id: String): Recipe = withContext(Dispatchers.IO) {
@@ -142,7 +170,14 @@ class RecipeRepository internal constructor(
      */
     suspend fun writePlannedDate(recipeId: String, date: LocalDate?): PlannedWrite = withContext(Dispatchers.IO) {
         if (!configured || raw.none { it.id == recipeId && it.notionPageId != null }) PlannedWrite.UNAVAILABLE
-        else if (reader().updatePlannedDate(recipeId, date)) PlannedWrite.WRITTEN else PlannedWrite.NO_COLUMN
+        else if (reader().updatePlannedDate(recipeId, date)) {
+            writtenDates[recipeId] = writeCounter.incrementAndGet() to date
+            // Keep the snapshot in step with what was just written, so the write is not mistaken for a change made in Notion.
+            notionPlans?.let { snapshot ->
+                notionPlans = snapshot.copy(plans = snapshot.plans + (recipeId to NotionPlan(date, snapshot.plans[recipeId]?.mealType)))
+            }
+            PlannedWrite.WRITTEN
+        } else PlannedWrite.NO_COLUMN
     }
 
     /** Returns false when the recipe is not from Notion or the database has no "Geplant am" column. */

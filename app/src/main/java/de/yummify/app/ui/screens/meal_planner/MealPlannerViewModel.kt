@@ -121,6 +121,7 @@ class MealPlannerViewModel(application: Application) : AndroidViewModel(applicat
 
     private fun reportSync(report: MealPlanRepository.PlannedSyncReport, userAction: Boolean) {
         if (report.problem != null && (userAction || report.missingColumn)) message.value = "Im Wochenplan gespeichert. Notion-Datum nicht aktualisiert: ${report.problem}"
+        else if (report.imported > 0) message.value = if (report.imported == 1) "1 Rezept aus Notion eingeplant" else "${report.imported} Rezepte aus Notion eingeplant"
     }
 
     fun syncFromNotion() {

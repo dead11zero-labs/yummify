@@ -31,3 +31,21 @@ fun MealPlanItem.matchesDate(date: java.time.LocalDate): Boolean {
     return !date.isBefore(monday) && !date.isAfter(monday.plusDays(6)) &&
         dayOfMonth == date.dayOfMonth && dayOfWeek == dayCodes[date.dayOfWeek.value - 1]
 }
+
+/**
+ * What a Notion recipe page says about its planning: the date column "Geplant am" (null when it is empty)
+ * and, if the database has one, the meal from a column like "Mahlzeit".
+ */
+data class NotionPlan(val date: java.time.LocalDate?, val mealType: MealType? = null)
+
+/** Reads "Frühstück", "Mittagessen", "Abendbrot", "Snack" (and the English names); anything else is null. */
+fun mealTypeFromText(text: String?): MealType? {
+    val value = text?.trim()?.lowercase() ?: return null
+    return when {
+        value.contains("früh") || value.contains("breakfast") -> MealType.BREAKFAST
+        value.contains("mittag") || value.contains("lunch") -> MealType.LUNCH
+        value.contains("abend") || value.contains("dinner") -> MealType.DINNER
+        value.contains("snack") || value.contains("zwischen") -> MealType.SNACK
+        else -> null
+    }
+}

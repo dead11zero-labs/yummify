@@ -6,6 +6,7 @@ import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
 import de.yummify.app.data.model.MealPlanItem
 import de.yummify.app.data.model.MealType
+import de.yummify.app.data.model.NotionPlan
 import de.yummify.app.data.model.Recipe
 import de.yummify.app.data.model.matchesDate
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -53,20 +54,7 @@ class MealPlanRepository internal constructor(private val context: Context) {
     }
 
     fun addMealPlan(recipe: Recipe, date: LocalDate, mealType: MealType): MealPlanItem {
-        val newItem = MealPlanItem(
-            id = UUID.randomUUID().toString(),
-            dayOfWeek = DAY_CODES[date.dayOfWeek.value - 1],
-            dayOfMonth = date.dayOfMonth,
-            mealType = mealType,
-            recipeId = recipe.id,
-            recipeTitle = recipe.title,
-            imageUrl = recipe.imageUrl,
-            calories = recipe.calories,
-            proteinGrams = recipe.proteinGrams,
-            cookTimeMinutes = recipe.cookTimeMinutes,
-            isCooked = false,
-            plannedDate = date.toString()
-        )
+        val newItem = newMeal(recipe, date, mealType)
         saveMeals(_plannedMeals.value.filterNot { it.matchesDate(date) && it.mealType == mealType } + newItem)
         return newItem
     }
@@ -84,18 +72,34 @@ class MealPlanRepository internal constructor(private val context: Context) {
         gson.fromJson<Map<String, String>>(prefs.getString(KEY_SYNCED_DATES, null), object : TypeToken<Map<String, String>>() {}.type)
     }.getOrNull().orEmpty().toMutableMap()
     private val reconcileLock = kotlinx.coroutines.sync.Mutex()
+    // Notion refresh whose planning was already taken over, so each load is imported once.
+    private var importedGeneration: Int? = null
 
     private fun saveSyncedDates() { prefs.edit().putString(KEY_SYNCED_DATES, gson.toJson(syncedDates)).apply() }
 
     /** Result of [reconcilePlannedDates]: how many recipes were written and what stopped the run, if anything. */
-    data class PlannedSyncReport(val written: Int = 0, val problem: String? = null, val missingColumn: Boolean = false, val pending: Int = 0)
+    data class PlannedSyncReport(val written: Int = 0, val problem: String? = null, val missingColumn: Boolean = false, val pending: Int = 0, val imported: Int = 0)
 
     /**
      * Brings Notion's "Geplant am" in line with the meal plan for every recipe whose date differs from what was last
      * written. Failed or skipped writes stay pending and are retried by the next call, so changes made offline,
      * before Notion was set up, or while the date moved on (past plans) are not lost.
+     *
+     * Before that, dates set or changed directly in Notion since the last refresh are taken into the plan
+     * (see [importNotionPlans]); a change made in the app that is still pending wins over one made in Notion.
      */
     suspend fun reconcilePlannedDates(recipes: RecipeRepository, today: LocalDate = LocalDate.now()): PlannedSyncReport = reconcileLock.withLock {
+        val imported = recipes.notionPlans()?.takeIf { it.generation != importedGeneration }?.let { snapshot ->
+            val result = importNotionPlans(_plannedMeals.value, syncedDates, snapshot.plans, recipes.state.value.recipes, today)
+            importedGeneration = snapshot.generation
+            if (result.meals != _plannedMeals.value) saveMeals(result.meals)
+            if (result.synced != syncedDates.toMap()) { syncedDates.clear(); syncedDates.putAll(result.synced); saveSyncedDates() }
+            result.imported
+        } ?: 0
+        reconcileWrites(recipes, today).copy(imported = imported)
+    }
+
+    private suspend fun reconcileWrites(recipes: RecipeRepository, today: LocalDate): PlannedSyncReport {
         val todo = pendingPlannedUpdates(_plannedMeals.value, syncedDates, today)
         var written = 0
         for ((recipeId, date) in todo) {
@@ -105,16 +109,16 @@ class MealPlanRepository internal constructor(private val context: Context) {
                         if (date == null) syncedDates.remove(recipeId) else syncedDates[recipeId] = date.toString()
                         saveSyncedDates(); written++
                     }
-                    RecipeRepository.PlannedWrite.NO_COLUMN -> return@withLock PlannedSyncReport(written, missingColumn = true, pending = todo.size - written,
+                    RecipeRepository.PlannedWrite.NO_COLUMN -> return PlannedSyncReport(written, missingColumn = true, pending = todo.size - written,
                         problem = "Die Rezept-Datenbank in Notion hat keine Datumsspalte „Geplant am“. Lege sie dort an (Typ „Datum“), dann wird der Wochenplan übertragen.")
                     RecipeRepository.PlannedWrite.UNAVAILABLE -> Unit   // Notion not set up or recipe not loaded yet: stays pending
                 }
             } catch (e: kotlinx.coroutines.CancellationException) { throw e
             } catch (e: Exception) {
-                return@withLock PlannedSyncReport(written, problem = e.message ?: "Notion nicht erreichbar", pending = todo.size - written)
+                return PlannedSyncReport(written, problem = e.message ?: "Notion nicht erreichbar", pending = todo.size - written)
             }
         }
-        PlannedSyncReport(written, pending = todo.size - written)
+        return PlannedSyncReport(written, pending = todo.size - written)
     }
 
     /** The date to show in Notion's single "Geplant am" column for a recipe planned zero or more times. */
@@ -135,6 +139,74 @@ class MealPlanRepository internal constructor(private val context: Context) {
                 if (meal.calories == 450 && meal.proteinGrams == 25 && meal.cookTimeMinutes == 25)
                     meal.copy(calories = null, proteinGrams = null, cookTimeMinutes = null) else meal
             }
+
+        internal fun newMeal(recipe: Recipe, date: LocalDate, mealType: MealType, id: String = UUID.randomUUID().toString()) = MealPlanItem(
+            id = id,
+            dayOfWeek = DAY_CODES[date.dayOfWeek.value - 1],
+            dayOfMonth = date.dayOfMonth,
+            mealType = mealType,
+            recipeId = recipe.id,
+            recipeTitle = recipe.title,
+            imageUrl = recipe.imageUrl,
+            calories = recipe.calories,
+            proteinGrams = recipe.proteinGrams,
+            cookTimeMinutes = recipe.cookTimeMinutes,
+            isCooked = false,
+            plannedDate = date.toString()
+        )
+
+        internal data class NotionImport(val meals: List<MealPlanItem>, val synced: Map<String, String>, val imported: Int)
+
+        /**
+         * Takes dates that were set or changed in Notion's "Geplant am" into the plan. Notion counts as changed where it
+         * differs from what the app last wrote ([synced]). Rules:
+         * - A change in the app that is not yet written (the plan's next date differs from [synced]) wins; Notion is left for the write-back.
+         * - New date: the recipe goes to the meal from Notion's meal column, otherwise lunch. If that slot is taken by another
+         *   recipe, the next free one is used (lunch, dinner, breakfast, snack); with a full day nothing is planned.
+         * - Moved date: the not yet cooked entry on the old date is moved, as long as that date is not in the past.
+         * - Cleared date: the not yet cooked entry on the old upcoming date is removed.
+         * - Past dates in Notion are not planned, so old values in the database do not fill up past weeks.
+         */
+        internal fun importNotionPlans(
+            meals: List<MealPlanItem>, synced: Map<String, String>, notion: Map<String, NotionPlan>,
+            recipes: List<Recipe>, today: LocalDate, newId: () -> String = { UUID.randomUUID().toString() }
+        ): NotionImport {
+            var list = meals
+            val known = synced.toMutableMap()
+            var imported = 0
+            for ((recipeId, plan) in notion) {
+                val notionDate = plan.date?.toString()
+                val lastWritten = known[recipeId]
+                if (notionDate == lastWritten) continue
+                val local = nextPlannedDate(list, recipeId, today)?.toString()
+                if (local == notionDate) { if (notionDate == null) known.remove(recipeId) else known[recipeId] = notionDate; continue }
+                if (local != lastWritten) continue
+                if (plan.date != null && plan.date.isBefore(today)) continue
+
+                val oldDate = lastWritten?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
+                var next = if (oldDate != null && !oldDate.isBefore(today))
+                    list.filterNot { it.recipeId == recipeId && !it.isCooked && it.plannedDate == lastWritten } else list
+                if (plan.date != null) {
+                    if (next.none { it.recipeId == recipeId && it.plannedDate == notionDate }) {
+                        val recipe = recipes.firstOrNull { it.id == recipeId } ?: continue
+                        val slot = freeSlot(next, plan.date, plan.mealType) ?: continue
+                        next = next + newMeal(recipe, plan.date, slot, newId())
+                        imported++
+                    }
+                    known[recipeId] = notionDate!!
+                } else {
+                    // Notion was cleared. A past entry stays in the plan as history; remember it so it is not written back.
+                    val remaining = nextPlannedDate(next, recipeId, today)
+                    if (remaining != null && remaining.isBefore(today)) known[recipeId] = remaining.toString() else known.remove(recipeId)
+                }
+                list = next
+            }
+            return NotionImport(list, known, imported)
+        }
+
+        private fun freeSlot(meals: List<MealPlanItem>, date: LocalDate, preferred: MealType?): MealType? =
+            (listOfNotNull(preferred) + listOf(MealType.LUNCH, MealType.DINNER, MealType.BREAKFAST, MealType.SNACK)).distinct()
+                .firstOrNull { type -> meals.none { it.mealType == type && it.matchesDate(date) } }
 
         /** Recipes whose "Geplant am" must change: planned ones that differ from [synced], and cleared ones Notion still holds. */
         internal fun pendingPlannedUpdates(meals: List<MealPlanItem>, synced: Map<String, String>, today: LocalDate): Map<String, LocalDate?> =

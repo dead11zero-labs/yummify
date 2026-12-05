@@ -6,6 +6,8 @@ import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import de.yummify.app.data.model.Ingredient
+import de.yummify.app.data.model.NotionPlan
+import de.yummify.app.data.model.mealTypeFromText
 import de.yummify.app.data.model.Recipe
 import de.yummify.app.data.repository.RecipeRepository
 import okhttp3.MediaType.Companion.toMediaType
@@ -60,7 +62,20 @@ class NotionRecipeReader(
 
     private fun schema(): JsonObject = schema ?: (request("data_sources/${sources().first()}").getAsJsonObject("properties") ?: JsonObject()).also { schema = it }
 
-    fun fetchAll(): List<Recipe> = sources().flatMap { source ->
+    /**
+     * Planning per recipe id from the last [fetchAll]. Only recipes from a database with a date column
+     * "Geplant am" are listed; an empty column gives a [NotionPlan] with date null.
+     */
+    var lastPlans: Map<String, NotionPlan> = emptyMap()
+        private set
+
+    fun fetchAll(): List<Recipe> {
+        val pages = sources().flatMap { fetchPages(it) }
+        lastPlans = pages.mapNotNull { page -> page.string("id")?.let { id -> plan(page)?.let { id to it } } }.toMap()
+        return pages.mapNotNull { toRecipe(it) }
+    }
+
+    private fun fetchPages(source: String): List<JsonObject> {
         val pages = mutableListOf<JsonObject>()
         var cursor: String? = null
         do {
@@ -70,7 +85,7 @@ class NotionRecipeReader(
             result.getAsJsonArray("results")?.forEach { pages += it.asJsonObject }
             cursor = if (result["has_more"]?.asBoolean == true) result.string("next_cursor") else null
         } while (cursor != null)
-        pages.mapNotNull { toRecipe(it) }
+        return pages
     }
 
     /** Page properties plus the full page body as Markdown-like lines. */
@@ -114,6 +129,8 @@ class NotionRecipeReader(
     companion object {
         const val PLANNED_DATE = "Geplant am"
         const val RATING = "Bewertung"
+        /** Optional select or text column that says which meal a planned recipe is for. Without it the plan goes to lunch. */
+        val MEAL_COLUMNS = listOf("Mahlzeit", "Mahlzeiten", "Essenszeit")
 
         private fun JsonObject.string(key: String): String? = get(key)?.takeUnless { it.isJsonNull }?.takeIf { it.isJsonPrimitive }?.asString
         private fun JsonObject.obj(key: String): JsonObject? = get(key)?.takeIf { it.isJsonObject }?.asJsonObject
@@ -149,6 +166,15 @@ class NotionRecipeReader(
             property ?: return null
             if (property.string("type") == "number") return property.get("number")?.takeUnless { it.isJsonNull }?.asDouble
             return text(property)?.let { Regex("""\d+(?:[.,]\d+)?""").find(it)?.value?.replace(',', '.')?.toDoubleOrNull() }
+        }
+
+        /** Null when the page has no date column "Geplant am". Date-times count by their day. */
+        internal fun plan(page: JsonObject): NotionPlan? {
+            val properties = page.obj("properties") ?: return null
+            val column = properties.obj(PLANNED_DATE)?.takeIf { it.string("type") == "date" } ?: return null
+            val date = column.obj("date")?.string("start")?.take(10)?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
+            val meal = MEAL_COLUMNS.firstNotNullOfOrNull { name -> names(properties.obj(name)).firstNotNullOfOrNull { mealTypeFromText(it) } }
+            return NotionPlan(date, meal)
         }
 
         internal fun toRecipe(page: JsonObject): Recipe? {

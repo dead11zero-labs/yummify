@@ -91,7 +91,7 @@ class MainActivity : ComponentActivity() {
         val prefsRepo = UserPreferencesRepository.getInstance(applicationContext)
         // From Android 13 on the language can also be changed in the system settings; that choice wins.
         AppLocale.systemChoice(this)?.let { if (it != prefsRepo.preferences.value.appLanguage) prefsRepo.setAppLanguage(it) }
-        // Notion's "Geplant am" follows the meal plan: write what is still pending whenever the recipes are loaded.
+        // Each load from Notion first takes over dates planned there ("Geplant am", default lunch), then writes what is still pending.
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 val recipeRepo = RecipeRepository.getInstance(applicationContext)
@@ -117,6 +117,8 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         de.yummify.app.data.repository.InventoryRepository.getInstance(applicationContext).syncOnResume()
+        // Plans made in Notion while the app was in the background show up without a manual refresh.
+        RecipeRepository.getInstance(applicationContext).refreshIfStale()
         de.yummify.app.widget.MealPlannerWidgetProvider.updateAllWidgets(applicationContext)
         de.yummify.app.widget.ShoppingListWidgetProvider.updateAllWidgets(applicationContext)
     }
